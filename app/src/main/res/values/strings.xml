@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">EchoVault</string>
+    <string name="nav_assistant">Voice Studio</string>
+    <string name="nav_models">Model Hub</string>
+    <string name="nav_history">Vault &amp; Privacy</string>
+    <string name="offline_badge">100% Offline • On-Device</string>
+    <string name="notification_channel_name">Offline Voice Assistant</string>
+    <string name="notification_channel_desc">Keeps offline voice-to-voice listening active in the background and when screen is off.</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_resume">Resume</string>
+    <string name="action_stop">Stop</string>
+</resources>
