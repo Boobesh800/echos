@@ -4,6 +4,9 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
 import androidx.core.content.ContextCompat
 import com.example.data.local.ChatRepository
 import com.example.data.local.LocalModelEntity
@@ -12,6 +15,7 @@ import com.example.data.local.UserPreferences
 import com.example.model.LlmEngineStatus
 import com.example.model.ModelType
 import com.example.model.OfflineLlmEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -21,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 sealed interface AssistantPipelineState {
@@ -37,14 +42,24 @@ class VoiceAssistantOrchestrator(
     private val settingsStore: SettingsDataStore,
     val llmEngine: OfflineLlmEngine,
     val speechRecognizer: OfflineSpeechRecognizer,
-    val ttsManager: OfflineTtsManager
+    val ttsManager: OfflineTtsManager,
+    private val audioCuePlayer: OfflineAudioCuePlayer = OfflineAudioCuePlayer()
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
 
     private var activeJob: Job? = null
     private var recoveryJob: Job? = null
+    private var micStartJob: Job? = null
+    private var watchdogJob: Job? = null
+    private var turnWakeLock: PowerManager.WakeLock? = null
     private var currentPrefs = UserPreferences()
+
+    @Volatile
     private var isProcessingTurn = false
+
+    @Volatile
+    private var lastStateTimestampMs = SystemClock.elapsedRealtime()
 
     private val _pipelineState = MutableStateFlow<AssistantPipelineState>(AssistantPipelineState.Idle)
     val pipelineState: StateFlow<AssistantPipelineState> = _pipelineState.asStateFlow()
@@ -67,6 +82,77 @@ class VoiceAssistantOrchestrator(
         }
         scope.launch {
             autoRestoreReadyModels()
+        }
+        startPipelineHealthWatchdog()
+    }
+
+    private fun updatePipelineState(state: AssistantPipelineState) {
+        lastStateTimestampMs = SystemClock.elapsedRealtime()
+        _pipelineState.value = state
+    }
+
+    private fun startPipelineHealthWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch(Dispatchers.Default) {
+            while (isActive) {
+                delay(WATCHDOG_POLL_MS)
+                checkPipelineHealth()
+            }
+        }
+    }
+
+    fun onServiceHeartbeat() {
+        scope.launch {
+            checkPipelineHealth()
+        }
+    }
+
+    private fun checkPipelineHealth() {
+        val elapsedSinceStateChange = SystemClock.elapsedRealtime() - lastStateTimestampMs
+        val state = _pipelineState.value
+
+        val thinkingStalled = (state is AssistantPipelineState.Thinking || isProcessingTurn) &&
+            elapsedSinceStateChange > THINKING_STALL_TIMEOUT_MS
+        val speakingDropped = state is AssistantPipelineState.Speaking &&
+            !ttsManager.isSpeaking.value &&
+            elapsedSinceStateChange > SPEAKING_QUIET_STALL_MS
+        val speakingStalled = state is AssistantPipelineState.Speaking &&
+            elapsedSinceStateChange > SPEAKING_STALL_TIMEOUT_MS
+
+        if (thinkingStalled || speakingDropped || speakingStalled) {
+            Log.w(
+                TAG,
+                "Pipeline watchdog detected stalled state ($state for ${elapsedSinceStateChange}ms); recovering"
+            )
+            scope.launch {
+                activeJob?.cancel()
+                activeJob = null
+                ttsManager.stopSpeaking()
+                releaseTurnWakeLock()
+                isProcessingTurn = false
+                autoRestoreReadyModels()
+                if (!_isPausedInBackground.value &&
+                    (_isBackgroundServiceActive.value || currentPrefs.handsFreeContinuous)
+                ) {
+                    startVoiceTurnInternal(allowAutoService = false, playCue = false)
+                } else {
+                    updatePipelineState(AssistantPipelineState.Idle)
+                }
+            }
+            return
+        }
+
+        // If background service is running and unpaused but pipeline silently stopped in Idle/Error, re-arm
+        if (_isBackgroundServiceActive.value &&
+            !_isPausedInBackground.value &&
+            !isProcessingTurn &&
+            (state is AssistantPipelineState.Idle || state is AssistantPipelineState.Error) &&
+            elapsedSinceStateChange > IDLE_REARM_MS
+        ) {
+            Log.i(TAG, "Background voice service heartbeat re-arming listening after $state")
+            scope.launch {
+                startVoiceTurnInternal(allowAutoService = false, playCue = false)
+            }
         }
     }
 
@@ -113,7 +199,7 @@ class VoiceAssistantOrchestrator(
             settingsStore.setActiveSttModelId(model.id)
             val res = speechRecognizer.loadModel(model.localPath)
             if (res.isSuccess && wasListening) {
-                beginMicCapture()
+                beginMicCapture(playCue = false)
             }
             res
         }
@@ -128,11 +214,15 @@ class VoiceAssistantOrchestrator(
     }
 
     fun startVoiceTurn() {
-        startVoiceTurnInternal(allowAutoService = true)
+        startVoiceTurnInternal(allowAutoService = true, playCue = true)
     }
 
-    private fun startVoiceTurnInternal(allowAutoService: Boolean) {
+    private fun startVoiceTurnInternal(
+        allowAutoService: Boolean,
+        playCue: Boolean
+    ) {
         recoveryJob?.cancel()
+        micStartJob?.cancel()
         _isPausedInBackground.value = false
         ttsManager.stopSpeaking()
 
@@ -156,13 +246,15 @@ class VoiceAssistantOrchestrator(
         }
 
         if (!speechRecognizer.isModelLoaded.value) {
-            scope.launch {
+            micStartJob = scope.launch {
                 autoRestoreReadyModels()
                 if (speechRecognizer.isModelLoaded.value) {
-                    beginMicCapture()
+                    beginMicCapture(playCue = playCue)
                 } else {
-                    _pipelineState.value = AssistantPipelineState.Error(
-                        "Download an offline Voice Ear in Model Hub to enable offline voice."
+                    updatePipelineState(
+                        AssistantPipelineState.Error(
+                            "Download an offline Voice Ear in Model Hub to enable offline voice."
+                        )
                     )
                 }
             }
@@ -170,18 +262,25 @@ class VoiceAssistantOrchestrator(
             if (llmEngine.status.value is LlmEngineStatus.Unloaded) {
                 scope.launch { autoRestoreReadyModels() }
             }
-            beginMicCapture()
+            micStartJob = scope.launch {
+                beginMicCapture(playCue = playCue)
+            }
         }
     }
 
-    private fun beginMicCapture() {
+    private suspend fun beginMicCapture(playCue: Boolean) {
         if (isProcessingTurn || _isPausedInBackground.value) return
-        _pipelineState.value = AssistantPipelineState.Listening("")
+        if (playCue && currentPrefs.audioCuesEnabled) {
+            audioCuePlayer.playReadyCue()
+        }
+        if (isProcessingTurn || _isPausedInBackground.value) return
+
+        updatePipelineState(AssistantPipelineState.Listening(""))
         speechRecognizer.startListening(
             onPartialResult = { partial ->
                 scope.launch {
                     if (!isProcessingTurn && _pipelineState.value is AssistantPipelineState.Listening) {
-                        _pipelineState.value = AssistantPipelineState.Listening(partial)
+                        updatePipelineState(AssistantPipelineState.Listening(partial))
                     }
                 }
             },
@@ -192,7 +291,7 @@ class VoiceAssistantOrchestrator(
             },
             onError = { message ->
                 scope.launch {
-                    _pipelineState.value = AssistantPipelineState.Error(message)
+                    updatePipelineState(AssistantPipelineState.Error(message))
                     scheduleBackgroundRecoveryIfNeeded()
                 }
             }
@@ -200,32 +299,36 @@ class VoiceAssistantOrchestrator(
     }
 
     fun stopVoiceTurnAndCommit() {
+        micStartJob?.cancel()
         val pending = speechRecognizer.stopListening(emitPendingFinal = true)
         if (pending.isNotBlank()) {
             handleRecognizedSpeech(pending)
         } else if (_pipelineState.value is AssistantPipelineState.Listening) {
-            _pipelineState.value = AssistantPipelineState.Idle
+            updatePipelineState(AssistantPipelineState.Idle)
         }
     }
 
     fun pauseListening() {
         recoveryJob?.cancel()
+        micStartJob?.cancel()
         _isPausedInBackground.value = true
         isProcessingTurn = false
         speechRecognizer.stopListening(emitPendingFinal = false)
         ttsManager.stopSpeaking()
         activeJob?.cancel()
-        _pipelineState.value = AssistantPipelineState.Idle
+        releaseTurnWakeLock()
+        updatePipelineState(AssistantPipelineState.Idle)
     }
 
     fun stopSpeaking() {
         ttsManager.stopSpeaking()
+        releaseTurnWakeLock()
         if ((_isBackgroundServiceActive.value || currentPrefs.handsFreeContinuous) &&
             !_isPausedInBackground.value
         ) {
-            startVoiceTurnInternal(allowAutoService = false)
+            startVoiceTurnInternal(allowAutoService = false, playCue = true)
         } else {
-            _pipelineState.value = AssistantPipelineState.Idle
+            updatePipelineState(AssistantPipelineState.Idle)
         }
     }
 
@@ -233,6 +336,7 @@ class VoiceAssistantOrchestrator(
         val clean = question.trim()
         if (clean.isEmpty()) return
         recoveryJob?.cancel()
+        micStartJob?.cancel()
         speechRecognizer.stopListening(emitPendingFinal = false)
         ttsManager.stopSpeaking()
         processUserPrompt(clean, inputMode = "text", speakReply = speakReply)
@@ -245,8 +349,10 @@ class VoiceAssistantOrchestrator(
         try {
             ContextCompat.startForegroundService(context, intent)
         } catch (_: Throwable) {
-            _pipelineState.value = AssistantPipelineState.Error(
-                "Grant Microphone permission in the app first to run background voice."
+            updatePipelineState(
+                AssistantPipelineState.Error(
+                    "Grant Microphone permission in the app first to run background voice."
+                )
             )
         }
     }
@@ -265,7 +371,7 @@ class VoiceAssistantOrchestrator(
             _pipelineState.value !is AssistantPipelineState.Listening &&
             _pipelineState.value !is AssistantPipelineState.Speaking
         ) {
-            startVoiceTurnInternal(allowAutoService = false)
+            startVoiceTurnInternal(allowAutoService = false, playCue = true)
         }
     }
 
@@ -282,9 +388,11 @@ class VoiceAssistantOrchestrator(
             if ((_isBackgroundServiceActive.value || currentPrefs.handsFreeContinuous) &&
                 !_isPausedInBackground.value
             ) {
-                beginMicCapture()
+                micStartJob = scope.launch {
+                    beginMicCapture(playCue = false)
+                }
             } else {
-                _pipelineState.value = AssistantPipelineState.Idle
+                updatePipelineState(AssistantPipelineState.Idle)
             }
             return
         }
@@ -294,13 +402,17 @@ class VoiceAssistantOrchestrator(
             val lower = cleaned.lowercase()
             val idx = lower.indexOf(wake)
             if (idx == -1) {
-                beginMicCapture()
+                micStartJob = scope.launch {
+                    beginMicCapture(playCue = false)
+                }
                 return
             }
             cleaned = cleaned.substring(idx + wake.length).trim(' ', ',', '.', ':')
             if (cleaned.isBlank()) {
-                _pipelineState.value = AssistantPipelineState.Listening("Listening for your question…")
-                beginMicCapture()
+                updatePipelineState(AssistantPipelineState.Listening("Listening for your question…"))
+                micStartJob = scope.launch {
+                    beginMicCapture(playCue = true)
+                }
                 return
             }
         }
@@ -316,9 +428,15 @@ class VoiceAssistantOrchestrator(
     ) {
         activeJob?.cancel()
         isProcessingTurn = true
+        acquireTurnWakeLock()
+
         activeJob = scope.launch {
+            var keepWakeLockForTts = false
             try {
-                _pipelineState.value = AssistantPipelineState.Thinking(prompt, "")
+                if (inputMode == "voice" && currentPrefs.audioCuesEnabled) {
+                    audioCuePlayer.playCapturedCue()
+                }
+                updatePipelineState(AssistantPipelineState.Thinking(prompt, ""))
 
                 if (llmEngine.status.value !is LlmEngineStatus.Ready) {
                     val readyLlms = repository.getReadyModelsByType(ModelType.LLM.name)
@@ -326,12 +444,15 @@ class VoiceAssistantOrchestrator(
                         ?: readyLlms.firstOrNull()
                     if (target == null) {
                         val noModelMsg = "No offline brain model installed. Open Model Hub to download Qwen2.5 0.5B."
-                        _pipelineState.value = AssistantPipelineState.Error(noModelMsg)
+                        updatePipelineState(AssistantPipelineState.Error(noModelMsg))
                         if (speakReply) {
+                            keepWakeLockForTts = true
                             ttsManager.speakOffline(
                                 rawText = "No offline brain model is installed yet. Please open Model Hub to download one.",
                                 strictOffline = currentPrefs.strictOfflineLock
-                            )
+                            ) {
+                                releaseTurnWakeLock()
+                            }
                         }
                         return@launch
                     }
@@ -342,8 +463,10 @@ class VoiceAssistantOrchestrator(
                         maxTokens = currentPrefs.maxTokens
                     )
                     if (loadRes.isFailure) {
-                        _pipelineState.value = AssistantPipelineState.Error(
-                            loadRes.exceptionOrNull()?.message ?: "Failed to load offline model."
+                        updatePipelineState(
+                            AssistantPipelineState.Error(
+                                loadRes.exceptionOrNull()?.message ?: "Failed to load offline model."
+                            )
                         )
                         scheduleBackgroundRecoveryIfNeeded()
                         return@launch
@@ -378,9 +501,11 @@ class VoiceAssistantOrchestrator(
                 ).collect { chunk ->
                     if (chunk.textDelta.isNotEmpty()) {
                         replyBuilder.append(chunk.textDelta)
-                        _pipelineState.value = AssistantPipelineState.Thinking(
-                            userPrompt = prompt,
-                            partialReply = cleanModelReply(replyBuilder.toString())
+                        updatePipelineState(
+                            AssistantPipelineState.Thinking(
+                                userPrompt = prompt,
+                                partialReply = cleanModelReply(replyBuilder.toString())
+                            )
                         )
                     }
                     if (chunk.isDone) {
@@ -405,41 +530,47 @@ class VoiceAssistantOrchestrator(
                 isProcessingTurn = false
 
                 if (speakReply) {
-                    _pipelineState.value = AssistantPipelineState.Speaking(finalReply)
+                    keepWakeLockForTts = true
+                    updatePipelineState(AssistantPipelineState.Speaking(finalReply))
                     ttsManager.speakOffline(
                         rawText = finalReply,
                         strictOffline = currentPrefs.strictOfflineLock
                     ) {
+                        releaseTurnWakeLock()
                         scope.launch {
                             val shouldAutoResume = !_isPausedInBackground.value &&
                                 (currentPrefs.handsFreeContinuous || _isBackgroundServiceActive.value)
                             if (shouldAutoResume) {
-                                delay(400)
+                                delay(350)
                                 if (!_isPausedInBackground.value && !isProcessingTurn) {
-                                    startVoiceTurnInternal(allowAutoService = false)
+                                    startVoiceTurnInternal(allowAutoService = false, playCue = true)
                                 }
                             } else {
-                                _pipelineState.value = AssistantPipelineState.Idle
+                                updatePipelineState(AssistantPipelineState.Idle)
                             }
                         }
                     }
                 } else {
-                    _pipelineState.value = AssistantPipelineState.Idle
+                    updatePipelineState(AssistantPipelineState.Idle)
                 }
             } catch (e: Throwable) {
-                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (e is CancellationException) throw e
                 isProcessingTurn = false
-                _pipelineState.value = AssistantPipelineState.Error(
-                    e.message ?: "Offline inference interrupted."
+                updatePipelineState(
+                    AssistantPipelineState.Error(
+                        e.message ?: "Offline inference interrupted."
+                    )
                 )
                 if (speakReply &&
                     !_isPausedInBackground.value &&
                     (currentPrefs.handsFreeContinuous || _isBackgroundServiceActive.value)
                 ) {
+                    keepWakeLockForTts = true
                     ttsManager.speakOffline(
                         rawText = "Sorry, offline processing was interrupted. Please ask again.",
                         strictOffline = currentPrefs.strictOfflineLock
                     ) {
+                        releaseTurnWakeLock()
                         scheduleBackgroundRecoveryIfNeeded()
                     }
                 } else {
@@ -447,8 +578,36 @@ class VoiceAssistantOrchestrator(
                 }
             } finally {
                 isProcessingTurn = false
+                if (!keepWakeLockForTts) {
+                    releaseTurnWakeLock()
+                }
             }
         }
+    }
+
+    private fun acquireTurnWakeLock() {
+        try {
+            if (turnWakeLock?.isHeld == true) return
+            turnWakeLock = powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "EchoVault::TurnProcessingWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+                acquire(90_000L)
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "Turn WakeLock acquire skipped: ${t.message}")
+        }
+    }
+
+    private fun releaseTurnWakeLock() {
+        try {
+            if (turnWakeLock?.isHeld == true) {
+                turnWakeLock?.release()
+            }
+        } catch (_: Throwable) {
+        }
+        turnWakeLock = null
     }
 
     private fun cleanModelReply(raw: String): String {
@@ -474,8 +633,17 @@ class VoiceAssistantOrchestrator(
                 !_isPausedInBackground.value &&
                 !isProcessingTurn
             ) {
-                startVoiceTurnInternal(allowAutoService = false)
+                startVoiceTurnInternal(allowAutoService = false, playCue = false)
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "VoiceOrchestrator"
+        private const val WATCHDOG_POLL_MS = 10_000L
+        private const val THINKING_STALL_TIMEOUT_MS = 75_000L
+        private const val SPEAKING_QUIET_STALL_MS = 5_000L
+        private const val SPEAKING_STALL_TIMEOUT_MS = 95_000L
+        private const val IDLE_REARM_MS = 12_000L
     }
 }

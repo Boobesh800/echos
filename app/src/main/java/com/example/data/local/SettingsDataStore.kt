@@ -25,6 +25,7 @@ data class UserPreferences(
     val ttsPitch: Float = 1.0f,
     val maxTokens: Int = 768,
     val conciseVoiceReplies: Boolean = true,
+    val audioCuesEnabled: Boolean = true,
     val darkTheme: Boolean = true
 )
 
@@ -41,6 +42,7 @@ class SettingsDataStore(private val context: Context) {
         val TTS_PITCH = floatPreferencesKey("tts_pitch")
         val MAX_TOKENS = intPreferencesKey("max_tokens")
         val CONCISE_VOICE = booleanPreferencesKey("concise_voice")
+        val AUDIO_CUES_ENABLED = booleanPreferencesKey("audio_cues_enabled")
         val DARK_THEME = booleanPreferencesKey("dark_theme")
     }
 
@@ -56,6 +58,7 @@ class SettingsDataStore(private val context: Context) {
             ttsPitch = prefs[Keys.TTS_PITCH] ?: 1.0f,
             maxTokens = prefs[Keys.MAX_TOKENS] ?: 768,
             conciseVoiceReplies = prefs[Keys.CONCISE_VOICE] ?: true,
+            audioCuesEnabled = prefs[Keys.AUDIO_CUES_ENABLED] ?: true,
             darkTheme = prefs[Keys.DARK_THEME] ?: true
         )
     }
@@ -94,6 +97,10 @@ class SettingsDataStore(private val context: Context) {
 
     suspend fun setConciseVoiceReplies(concise: Boolean) {
         context.dataStore.edit { it[Keys.CONCISE_VOICE] = concise }
+    }
+
+    suspend fun setAudioCuesEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUDIO_CUES_ENABLED] = enabled }
     }
 
     suspend fun setDarkTheme(dark: Boolean) {

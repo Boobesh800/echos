@@ -67,9 +67,11 @@ fun HistoryPrivacyScreen(
     onWakePhraseChange: (String) -> Unit,
     onStrictOfflineChange: (Boolean) -> Unit,
     onConciseVoiceChange: (Boolean) -> Unit,
+    onAudioCuesChange: (Boolean) -> Unit,
     onTtsRateChange: (Float) -> Unit,
     onMaxTokensChange: (Int) -> Unit,
     onDarkThemeChange: (Boolean) -> Unit,
+    onOpenBatterySettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var confirmClearAll by remember { mutableStateOf(false) }
@@ -157,7 +159,7 @@ fun HistoryPrivacyScreen(
                                 Text(
                                     text = "${msg.role.uppercase()} • ${formatTimestamp(msg.timestamp)}",
                                     style = MonoTelemetryStyle,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Spacer(modifier = Modifier.height(4.dp))
                                 Text(
@@ -288,11 +290,52 @@ fun HistoryPrivacyScreen(
                         )
 
                         SettingSwitchRow(
-                            title = "Obsidian Dark Theme",
-                            subtitle = "Low-glare acoustic dark interface",
+                            title = "Listening Audio Cues",
+                            subtitle = "Plays soft chime tones when microphone arms and captures a question",
+                            checked = uiState.prefs.audioCuesEnabled,
+                            onCheckedChange = onAudioCuesChange,
+                            switchTestTag = "audio_cues_switch"
+                        )
+
+                        SettingSwitchRow(
+                            title = "Royal Gold & Red Theme",
+                            subtitle = "Rich metallic gold and crimson surfaces with black text",
                             checked = uiState.prefs.darkTheme,
                             onCheckedChange = onDarkThemeChange
                         )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "30+ Min Screen-Off Battery Mode",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = if (uiState.isBatteryUnrestricted) {
+                                        "Unrestricted (Protected against Doze throttling)"
+                                    } else {
+                                        "Optimized (May pause voice answers after ~30 min)"
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = onOpenBatterySettings,
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = MaterialTheme.colorScheme.onSurface
+                                ),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("settings_battery_mode_button")
+                            ) {
+                                Text(if (uiState.isBatteryUnrestricted) "Review" else "Unrestrict")
+                            }
+                        }
 
                         Column {
                             Row(
@@ -303,7 +346,7 @@ fun HistoryPrivacyScreen(
                                 Text(
                                     text = String.format(Locale.US, "%.2fx", uiState.prefs.ttsSpeechRate),
                                     style = MonoTelemetryStyle,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
                             Slider(
@@ -322,7 +365,7 @@ fun HistoryPrivacyScreen(
                                 Text(
                                     text = "${uiState.prefs.maxTokens} tok",
                                     style = MonoTelemetryStyle,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
                             Slider(
@@ -357,7 +400,12 @@ fun HistoryPrivacyScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmClearAll = false }) {
+                TextButton(
+                    onClick = { confirmClearAll = false },
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    )
+                ) {
                     Text("Cancel")
                 }
             }
@@ -404,6 +452,9 @@ private fun PrivacyShieldCard(
                 Spacer(modifier = Modifier.height(12.dp))
                 OutlinedButton(
                     onClick = onClearAllRequest,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
@@ -418,7 +469,7 @@ private fun PrivacyShieldCard(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
                         text = "Wipe Local Conversation History",
-                        color = MaterialTheme.colorScheme.error
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
@@ -493,7 +544,8 @@ private fun SettingSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    switchTestTag: String? = null
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -508,7 +560,11 @@ private fun SettingSwitchRow(
             )
         }
         Spacer(modifier = Modifier.width(12.dp))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            modifier = if (switchTestTag != null) Modifier.testTag(switchTestTag) else Modifier
+        )
     }
 }
 

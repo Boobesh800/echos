@@ -1,6 +1,7 @@
 package com.example.voice
 
 import android.Manifest
+import android.app.AlarmManager
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
@@ -14,6 +15,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -37,6 +39,9 @@ class VoiceAssistantService : Service() {
     private var wakeLockRenewalJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
+    @Volatile
+    private var lastWakeLockRefreshElapsedMs = 0L
+
     private val orchestrator: VoiceAssistantOrchestrator
         get() = (application as EchoVaultApp).orchestrator
 
@@ -52,6 +57,7 @@ class VoiceAssistantService : Service() {
             ACTION_STOP -> {
                 orchestrator.onServiceStopped()
                 wakeLockRenewalJob?.cancel()
+                cancelHeartbeatAlarm()
                 releaseWakeLock()
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -59,12 +65,26 @@ class VoiceAssistantService : Service() {
             }
             ACTION_PAUSE -> {
                 orchestrator.pauseListening()
+                cancelHeartbeatAlarm()
                 updateNotification("Paused • Tap Resume to listen offline", isPaused = true)
                 return START_STICKY
             }
             ACTION_RESUME -> {
-                acquireWakeLock()
+                acquireWakeLock(forceRefresh = true)
+                scheduleNextHeartbeatAlarm()
                 orchestrator.startVoiceTurn()
+                return START_STICKY
+            }
+            ACTION_HEARTBEAT -> {
+                if (!promoteToForeground()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (orchestrator.isBackgroundServiceActive.value && !orchestrator.isPausedInBackground.value) {
+                    acquireWakeLock(forceRefresh = true)
+                    scheduleNextHeartbeatAlarm()
+                    orchestrator.onServiceHeartbeat()
+                }
                 return START_STICKY
             }
             else -> {
@@ -73,6 +93,7 @@ class VoiceAssistantService : Service() {
                     return START_NOT_STICKY
                 }
                 startWakeLockRenewalLoop()
+                scheduleNextHeartbeatAlarm()
                 orchestrator.onServiceStarted()
                 observePipelineForNotification()
                 return START_STICKY
@@ -135,15 +156,63 @@ class VoiceAssistantService : Service() {
     }
 
     private fun startWakeLockRenewalLoop() {
-        acquireWakeLock()
+        acquireWakeLock(forceRefresh = true)
         wakeLockRenewalJob?.cancel()
-        wakeLockRenewalJob = serviceScope.launch {
+        wakeLockRenewalJob = serviceScope.launch(Dispatchers.Default) {
             while (isActive) {
-                delay(25 * 60 * 1000L) // Refresh every 25 minutes during extended screen-off use
+                delay(HEARTBEAT_POLL_MS)
                 if (orchestrator.isBackgroundServiceActive.value && !orchestrator.isPausedInBackground.value) {
-                    acquireWakeLock(forceRefresh = true)
+                    val elapsed = SystemClock.elapsedRealtime() - lastWakeLockRefreshElapsedMs
+                    if (elapsed >= WAKELOCK_REFRESH_INTERVAL_MS || wakeLock?.isHeld != true) {
+                        acquireWakeLock(forceRefresh = true)
+                        scheduleNextHeartbeatAlarm()
+                    }
+                    orchestrator.onServiceHeartbeat()
                 }
             }
+        }
+    }
+
+    private fun scheduleNextHeartbeatAlarm() {
+        try {
+            val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val triggerAt = SystemClock.elapsedRealtime() + WAKELOCK_REFRESH_INTERVAL_MS
+            val pendingIntent = buildHeartbeatPendingIntent()
+            alarmManager.setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                triggerAt,
+                pendingIntent
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun cancelHeartbeatAlarm() {
+        try {
+            val alarmManager = getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            alarmManager.cancel(buildHeartbeatPendingIntent())
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun buildHeartbeatPendingIntent(): PendingIntent {
+        val intent = Intent(this, VoiceAssistantService::class.java).apply {
+            action = ACTION_HEARTBEAT
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            PendingIntent.getForegroundService(
+                this,
+                19,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+        } else {
+            PendingIntent.getService(
+                this,
+                19,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
         }
     }
 
@@ -220,8 +289,9 @@ class VoiceAssistantService : Service() {
             "EchoVault::OfflineVoiceWakeLock"
         ).apply {
             setReferenceCounted(false)
-            acquire(45 * 60 * 1000L)
+            acquire(WAKELOCK_HOLD_MS)
         }
+        lastWakeLockRefreshElapsedMs = SystemClock.elapsedRealtime()
     }
 
     private fun releaseWakeLock() {
@@ -237,6 +307,7 @@ class VoiceAssistantService : Service() {
     override fun onDestroy() {
         stateObserverJob?.cancel()
         wakeLockRenewalJob?.cancel()
+        cancelHeartbeatAlarm()
         serviceScope.cancel()
         releaseWakeLock()
         super.onDestroy()
@@ -247,7 +318,11 @@ class VoiceAssistantService : Service() {
         const val ACTION_STOP = "com.example.voice.ACTION_STOP"
         const val ACTION_PAUSE = "com.example.voice.ACTION_PAUSE"
         const val ACTION_RESUME = "com.example.voice.ACTION_RESUME"
+        const val ACTION_HEARTBEAT = "com.example.voice.ACTION_HEARTBEAT"
         private const val CHANNEL_ID = "echovault_offline_voice"
         private const val NOTIFICATION_ID = 4041
+        private const val HEARTBEAT_POLL_MS = 60_000L
+        private const val WAKELOCK_REFRESH_INTERVAL_MS = 15 * 60 * 1000L
+        private const val WAKELOCK_HOLD_MS = 45 * 60 * 1000L
     }
 }

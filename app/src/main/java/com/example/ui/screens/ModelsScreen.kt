@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -260,7 +261,10 @@ fun ModelsScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { tokenDialogModel = null }) {
+                TextButton(
+                    onClick = { tokenDialogModel = null },
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface)
+                ) {
                     Text("Cancel")
                 }
             }
@@ -390,7 +394,7 @@ private fun CatalogModelCard(
                                 Text(
                                     text = "LOW-GB PICK",
                                     style = MonoTelemetryStyle,
-                                    color = MaterialTheme.colorScheme.primary,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                 )
                             }
@@ -438,9 +442,12 @@ private fun CatalogModelCard(
                     Text(
                         text = statusLabel,
                         style = MonoTelemetryStyle,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.onSurface
                     )
-                    TextButton(onClick = onCancel) {
+                    TextButton(
+                        onClick = onCancel,
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurface)
+                    ) {
                         Icon(Icons.Rounded.Close, contentDescription = "Cancel download", modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("Cancel")
@@ -451,7 +458,7 @@ private fun CatalogModelCard(
                 Text(
                     text = progress.errorMessage,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.error
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
 
@@ -499,7 +506,7 @@ private fun CatalogModelCard(
                                 Text(
                                     text = "Active Offline",
                                     style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
                                 )
                             }
                         }
@@ -572,7 +579,7 @@ private fun CustomLocalModelCard(
                 Text(
                     text = "ACTIVE",
                     style = MonoTelemetryStyle,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 8.dp)
                 )
             }
@@ -688,6 +695,7 @@ private fun CustomLinkAndImportCard(
 
                 OutlinedButton(
                     onClick = onImportFile,
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface),
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)

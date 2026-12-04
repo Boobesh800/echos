@@ -7,51 +7,54 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
-private val DarkColorScheme = darkColorScheme(
-    primary = BioluminescentTeal,
-    onPrimary = ObsidianVoid,
-    primaryContainer = Color(0xFF113838),
-    onPrimaryContainer = TealGlow,
-    secondary = AmberSignal,
-    onSecondary = ObsidianVoid,
-    secondaryContainer = Color(0xFF332611),
-    onSecondaryContainer = Color(0xFFFCD34D),
-    tertiary = EmeraldShield,
-    onTertiary = ObsidianVoid,
-    background = ObsidianVoid,
-    onBackground = IceWhite,
-    surface = MidnightSlate,
-    onSurface = IceWhite,
-    surfaceVariant = ElevatedCharcoal,
-    onSurfaceVariant = MutedSlate,
-    outline = SubtleBorderDark,
-    error = CoralAlert,
-    onError = ObsidianVoid
+private val RoyalGoldRedColorScheme = darkColorScheme(
+    primary = CrimsonRedPrimary,
+    onPrimary = PureBlack,
+    primaryContainer = CoralRedContainer,
+    onPrimaryContainer = PureBlack,
+    secondary = BurnishedGoldSecondary,
+    onSecondary = PureBlack,
+    secondaryContainer = SoftGoldContainer,
+    onSecondaryContainer = PureBlack,
+    tertiary = RichAmberTertiary,
+    onTertiary = PureBlack,
+    background = RoyalGoldCanvas,
+    onBackground = PureBlack,
+    surface = LuminousGoldSurface,
+    onSurface = PureBlack,
+    surfaceVariant = CoralRedContainer,
+    onSurfaceVariant = SoftBlackInk,
+    outline = CrimsonOutline,
+    error = ScarletError,
+    onError = PureBlack,
+    errorContainer = CoralRedContainer,
+    onErrorContainer = PureBlack
 )
 
-private val LightColorScheme = lightColorScheme(
-    primary = LightModeTeal,
-    onPrimary = Color.White,
-    primaryContainer = LightModeTealContainer,
-    onPrimaryContainer = Color(0xFF042F2E),
-    secondary = Color(0xFFD97706),
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFFFEF3C7),
-    onSecondaryContainer = Color(0xFF451A03),
-    tertiary = Color(0xFF059669),
-    onTertiary = Color.White,
-    background = AlabasterCanvas,
-    onBackground = InkCharcoal,
-    surface = CrispSurface,
-    onSurface = InkCharcoal,
-    surfaceVariant = SoftSlateSurface,
-    onSurfaceVariant = SecondaryInk,
-    outline = SubtleBorderLight,
-    error = Color(0xFFDC2626),
-    onError = Color.White
+private val ChampagneGoldRedColorScheme = lightColorScheme(
+    primary = SoftCrimsonPrimary,
+    onPrimary = PureBlack,
+    primaryContainer = PaleCoralContainer,
+    onPrimaryContainer = PureBlack,
+    secondary = BurnishedGoldSecondary,
+    onSecondary = PureBlack,
+    secondaryContainer = SoftGoldContainer,
+    onSecondaryContainer = PureBlack,
+    tertiary = RichAmberTertiary,
+    onTertiary = PureBlack,
+    background = ChampagneGoldCanvas,
+    onBackground = PureBlack,
+    surface = BrightGoldSurface,
+    onSurface = PureBlack,
+    surfaceVariant = RoseGoldVariant,
+    onSurfaceVariant = SoftBlackInk,
+    outline = WarmGoldOutline,
+    error = ScarletError,
+    onError = PureBlack,
+    errorContainer = RoseGoldVariant,
+    onErrorContainer = PureBlack
 )
 
 private val EchoVaultShapes = Shapes(
@@ -66,7 +69,7 @@ fun EchoVaultTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
+    val colorScheme = if (darkTheme) RoyalGoldRedColorScheme else ChampagneGoldRedColorScheme
     MaterialTheme(
         colorScheme = colorScheme,
         typography = Typography,

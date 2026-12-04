@@ -6,6 +6,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -33,12 +34,17 @@ class OfflineTtsManager(context: Context) {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var startWatchdogJob: Job? = null
     private var watchdogJob: Job? = null
+    private var initWatchdogJob: Job? = null
+    private val pendingInitCallbacks = mutableListOf<() -> Unit>()
 
     @Volatile
     private var isInitialized = false
 
     @Volatile
     private var isInitializing = false
+
+    @Volatile
+    private var initStartedElapsedMs = 0L
 
     @Volatile
     private var speechRate = 1.05f
@@ -78,16 +84,51 @@ class OfflineTtsManager(context: Context) {
     }
 
     private fun initTtsEngine(onReadyOnce: (() -> Unit)? = null) {
-        if (isInitializing) return
-        isInitializing = true
+        synchronized(completionLock) {
+            if (onReadyOnce != null) {
+                pendingInitCallbacks.add(onReadyOnce)
+            }
+            val stuckInitializing = isInitializing &&
+                (SystemClock.elapsedRealtime() - initStartedElapsedMs > INIT_TIMEOUT_MS)
+            if (isInitializing && !stuckInitializing) {
+                return
+            }
+            isInitializing = true
+            initStartedElapsedMs = SystemClock.elapsedRealtime()
+        }
+
+        initWatchdogJob?.cancel()
+        initWatchdogJob = scope.launch {
+            delay(INIT_TIMEOUT_MS)
+            val shouldFlush = synchronized(completionLock) {
+                if (isInitializing) {
+                    isInitializing = false
+                    isInitialized = false
+                    _isReady.value = false
+                    true
+                } else {
+                    false
+                }
+            }
+            if (shouldFlush) {
+                Log.w(TAG, "TextToSpeech init timed out after ${INIT_TIMEOUT_MS}ms; flushing waiters")
+                flushInitCallbacks()
+            }
+        }
+
         try {
             tts?.shutdown()
         } catch (_: Throwable) {
         }
         tts = TextToSpeech(appContext) { status ->
+            initWatchdogJob?.cancel()
             isInitializing = false
             if (status == TextToSpeech.SUCCESS) {
-                val engine = tts ?: return@TextToSpeech
+                val engine = tts
+                if (engine == null) {
+                    flushInitCallbacks()
+                    return@TextToSpeech
+                }
                 engine.setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -121,13 +162,24 @@ class OfflineTtsManager(context: Context) {
                 })
                 isInitialized = true
                 _isReady.value = true
-                onReadyOnce?.invoke()
+                flushInitCallbacks()
             } else {
                 Log.w(TAG, "TextToSpeech init failed with status $status")
                 isInitialized = false
                 _isReady.value = false
-                onReadyOnce?.invoke()
+                flushInitCallbacks()
             }
+        }
+    }
+
+    private fun flushInitCallbacks() {
+        val callbacks: List<() -> Unit>
+        synchronized(completionLock) {
+            callbacks = pendingInitCallbacks.toList()
+            pendingInitCallbacks.clear()
+        }
+        callbacks.forEach { cb ->
+            runCatching { cb.invoke() }
         }
     }
 
@@ -461,5 +513,6 @@ class OfflineTtsManager(context: Context) {
     companion object {
         private const val TAG = "OfflineTtsManager"
         private const val START_WATCHDOG_MS = 2500L
+        private const val INIT_TIMEOUT_MS = 4500L
     }
 }

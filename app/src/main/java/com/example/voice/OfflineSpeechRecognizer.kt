@@ -6,6 +6,9 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
@@ -19,8 +22,6 @@ import org.vosk.Recognizer
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
-import kotlin.math.abs
-import kotlin.math.sqrt
 
 class OfflineSpeechRecognizer(private val context: Context) {
 
@@ -28,8 +29,12 @@ class OfflineSpeechRecognizer(private val context: Context) {
     private var loadedModelPath: String? = null
     private var recognizer: Recognizer? = null
     private var audioRecord: AudioRecord? = null
+    private var noiseSuppressor: NoiseSuppressor? = null
+    private var automaticGainControl: AutomaticGainControl? = null
+    private var acousticEchoCanceler: AcousticEchoCanceler? = null
     private var captureThread: Thread? = null
 
+    private val vad = VoiceActivityDetector()
     private val isCapturing = AtomicBoolean(false)
     private val turnEmitted = AtomicBoolean(false)
 
@@ -118,6 +123,8 @@ class OfflineSpeechRecognizer(private val context: Context) {
         }
 
         audioRecord = record
+        attachHardwareAudioEffects(record.audioSessionId)
+        vad.resetSession()
         latestPartial = ""
         turnEmitted.set(false)
         isCapturing.set(true)
@@ -139,11 +146,10 @@ class OfflineSpeechRecognizer(private val context: Context) {
         captureThread = thread(start = true, name = "EchoVault-Mic") {
             val buffer = ByteArray(BUFFER_SIZE_BYTES)
             var activeTranscript = ""
-            var noiseFloorRms = INITIAL_NOISE_FLOOR
-            var smoothedGain = 1.0f
             var lastAcousticSpeechMs = System.currentTimeMillis()
             var lastPartialChangeMs = System.currentTimeMillis()
             var firstSpeechMs = 0L
+            var vadSegmentStartMs = 0L
             var consecutiveErrors = 0
             var zeroFrameCount = 0
             var reopenAttempts = 0
@@ -159,16 +165,15 @@ class OfflineSpeechRecognizer(private val context: Context) {
 
                     if (readBytes > 0 && isCapturing.get()) {
                         consecutiveErrors = 0
+                        val now = System.currentTimeMillis()
 
-                        val stats = processContinuousPcm(
+                        val decision = vad.processFrame(
                             bytes = buffer,
                             length = readBytes,
-                            noiseFloorRms = noiseFloorRms,
-                            currentGain = smoothedGain
+                            sampleRate = SAMPLE_RATE
                         )
-                        smoothedGain = stats.nextGain
 
-                        if (stats.peak == 0) {
+                        if (decision.peak == 0) {
                             zeroFrameCount++
                             if (zeroFrameCount >= ZERO_FRAME_REOPEN_THRESHOLD) {
                                 zeroFrameCount = 0
@@ -178,6 +183,7 @@ class OfflineSpeechRecognizer(private val context: Context) {
                                     val reopened = attemptReopen(bufferSize)
                                     if (reopened != null) {
                                         activeRecord = reopened
+                                        vad.resetUtterance()
                                         continue
                                     }
                                 }
@@ -187,65 +193,116 @@ class OfflineSpeechRecognizer(private val context: Context) {
                             reopenAttempts = 0
                         }
 
-                        if (activeTranscript.isBlank() && stats.rawRms > 0f && stats.rawRms < 0.06f) {
-                            noiseFloorRms = (noiseFloorRms * 0.94f + stats.rawRms * 0.06f)
-                                .coerceIn(0.005f, 0.035f)
-                        }
-
-                        _amplitude.value = stats.displayAmplitude
-                        val now = System.currentTimeMillis()
-                        val adaptiveSpeechThreshold = maxOf(MIN_SPEECH_RMS, noiseFloorRms * 2.0f)
-                        if (stats.rawRms >= adaptiveSpeechThreshold) {
+                        _amplitude.value = decision.displayAmplitude
+                        if (decision.isSpeechFrame) {
                             lastAcousticSpeechMs = now
                         }
 
-                        val accepted = localRecognizer.acceptWaveForm(buffer, readBytes)
-                        if (accepted) {
-                            val resultText = parseJsonField(localRecognizer.result, "text")
-                            val finalized = resultText.ifBlank { activeTranscript }
-                            if (finalized.isNotBlank() && turnEmitted.compareAndSet(false, true)) {
-                                activeTranscript = ""
-                                latestPartial = ""
-                                onFinalResult(finalized)
-                                break
+                        if (decision.justEnteredSpeech) {
+                            if (vadSegmentStartMs == 0L) {
+                                vadSegmentStartMs = now
+                            }
+                            // Flush circular pre-roll ring buffer so the opening syllables reach Vosk intact
+                            val preRollFrames = vad.drainPreRollExcludingLatest()
+                            for (preFrame in preRollFrames) {
+                                if (!isCapturing.get()) break
+                                localRecognizer.acceptWaveForm(preFrame, preFrame.size)
+                            }
+                        }
+
+                        // Feed audio to Vosk during speech + hangover + trailing endpoint silence
+                        val shouldDecode = decision.isSpeechActive ||
+                            decision.isSpeechFrame ||
+                            vadSegmentStartMs > 0L ||
+                            activeTranscript.isNotBlank()
+
+                        if (shouldDecode) {
+                            val accepted = localRecognizer.acceptWaveForm(buffer, readBytes)
+                            if (accepted) {
+                                val resultText = parseJsonField(localRecognizer.result, "text")
+                                val finalized = resultText.ifBlank { activeTranscript }.trim()
+                                if (finalized.isNotBlank() && isMeaningfulUtterance(finalized) &&
+                                    turnEmitted.compareAndSet(false, true)
+                                ) {
+                                    activeTranscript = ""
+                                    latestPartial = ""
+                                    firstSpeechMs = 0L
+                                    vadSegmentStartMs = 0L
+                                    vad.resetUtterance()
+                                    onFinalResult(finalized)
+                                    break
+                                } else {
+                                    activeTranscript = ""
+                                    latestPartial = ""
+                                    firstSpeechMs = 0L
+                                    vadSegmentStartMs = 0L
+                                    vad.resetUtterance()
+                                }
                             } else {
-                                activeTranscript = ""
-                                latestPartial = ""
-                                firstSpeechMs = 0L
-                            }
-                        } else {
-                            val partial = parseJsonField(localRecognizer.partialResult, "partial")
-                            if (partial.isNotBlank()) {
-                                if (activeTranscript.isBlank()) {
-                                    firstSpeechMs = now
-                                    lastAcousticSpeechMs = now
-                                    lastPartialChangeMs = now
+                                val partial = parseJsonField(localRecognizer.partialResult, "partial")
+                                if (partial.isNotBlank()) {
+                                    if (activeTranscript.isBlank()) {
+                                        firstSpeechMs = now
+                                        lastAcousticSpeechMs = now
+                                        lastPartialChangeMs = now
+                                    }
+                                    if (partial != activeTranscript) {
+                                        activeTranscript = partial
+                                        latestPartial = partial
+                                        lastPartialChangeMs = now
+                                        onPartialResult(partial)
+                                    }
                                 }
-                                if (partial != activeTranscript) {
-                                    activeTranscript = partial
-                                    latestPartial = partial
-                                    lastPartialChangeMs = now
-                                    onPartialResult(partial)
-                                }
-                            }
 
-                            if (activeTranscript.isNotBlank() && firstSpeechMs > 0L) {
                                 val acousticSilence = now - lastAcousticSpeechMs
-                                val partialIdle = now - lastPartialChangeMs
-                                val utteranceDuration = now - firstSpeechMs
-                                val shouldEndpoint =
-                                    (acousticSilence >= SILENCE_ENDPOINT_MS && utteranceDuration >= MIN_UTTERANCE_MS) ||
-                                        (partialIdle >= PARTIAL_STALL_ENDPOINT_MS && utteranceDuration >= MIN_UTTERANCE_MS) ||
-                                        utteranceDuration >= MAX_UTTERANCE_MS
+                                if (activeTranscript.isNotBlank() && firstSpeechMs > 0L) {
+                                    val partialIdle = now - lastPartialChangeMs
+                                    val utteranceDuration = now - firstSpeechMs
+                                    val shouldEndpoint =
+                                        (acousticSilence >= SILENCE_ENDPOINT_MS && utteranceDuration >= MIN_UTTERANCE_MS) ||
+                                            (partialIdle >= PARTIAL_STALL_ENDPOINT_MS && utteranceDuration >= MIN_UTTERANCE_MS) ||
+                                            utteranceDuration >= MAX_UTTERANCE_MS
 
-                                if (shouldEndpoint) {
-                                    val finalized = parseJsonField(localRecognizer.finalResult, "text")
-                                        .ifBlank { activeTranscript }
-                                    if (finalized.isNotBlank() && turnEmitted.compareAndSet(false, true)) {
-                                        activeTranscript = ""
-                                        latestPartial = ""
-                                        onFinalResult(finalized)
+                                    if (shouldEndpoint) {
+                                        val finalized = parseJsonField(localRecognizer.finalResult, "text")
+                                            .ifBlank { activeTranscript }
+                                            .trim()
+                                        if (finalized.isNotBlank() && isMeaningfulUtterance(finalized) &&
+                                            turnEmitted.compareAndSet(false, true)
+                                        ) {
+                                            activeTranscript = ""
+                                            latestPartial = ""
+                                            firstSpeechMs = 0L
+                                            vadSegmentStartMs = 0L
+                                            vad.resetUtterance()
+                                            onFinalResult(finalized)
+                                            break
+                                        } else {
+                                            // Noise false-positive with no real words: reset seamlessly without dropping mic
+                                            localRecognizer.reset()
+                                            activeTranscript = ""
+                                            latestPartial = ""
+                                            firstSpeechMs = 0L
+                                            vadSegmentStartMs = 0L
+                                            vad.resetUtterance()
+                                        }
+                                    }
+                                } else if (vadSegmentStartMs > 0L && !decision.isSpeechActive &&
+                                    acousticSilence >= SILENCE_ENDPOINT_MS
+                                ) {
+                                    // Speech energy happened without partial words yet: flush Vosk final or clear cleanly
+                                    val flushed = parseJsonField(localRecognizer.finalResult, "text").trim()
+                                    if (flushed.isNotBlank() && isMeaningfulUtterance(flushed) &&
+                                        turnEmitted.compareAndSet(false, true)
+                                    ) {
+                                        vadSegmentStartMs = 0L
+                                        vad.resetUtterance()
+                                        onFinalResult(flushed)
                                         break
+                                    } else {
+                                        localRecognizer.reset()
+                                        vadSegmentStartMs = 0L
+                                        vad.resetUtterance()
                                     }
                                 }
                             }
@@ -260,6 +317,7 @@ class OfflineSpeechRecognizer(private val context: Context) {
                                 if (reopened != null) {
                                     activeRecord = reopened
                                     consecutiveErrors = 0
+                                    vad.resetUtterance()
                                     continue
                                 }
                             }
@@ -284,6 +342,61 @@ class OfflineSpeechRecognizer(private val context: Context) {
                 }
             }
         }
+    }
+
+    private fun isMeaningfulUtterance(text: String): Boolean {
+        val normalized = text.trim()
+        if (normalized.length < 2) return false
+        return normalized.any { it.isLetterOrDigit() }
+    }
+
+    private fun attachHardwareAudioEffects(audioSessionId: Int) {
+        releaseAudioEffects()
+        try {
+            if (NoiseSuppressor.isAvailable()) {
+                noiseSuppressor = NoiseSuppressor.create(audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "NoiseSuppressor unavailable: ${t.message}")
+        }
+        try {
+            if (AutomaticGainControl.isAvailable()) {
+                automaticGainControl = AutomaticGainControl.create(audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "AutomaticGainControl unavailable: ${t.message}")
+        }
+        try {
+            if (AcousticEchoCanceler.isAvailable()) {
+                acousticEchoCanceler = AcousticEchoCanceler.create(audioSessionId)?.apply {
+                    enabled = true
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "AcousticEchoCanceler unavailable: ${t.message}")
+        }
+    }
+
+    private fun releaseAudioEffects() {
+        try {
+            noiseSuppressor?.release()
+        } catch (_: Throwable) {
+        }
+        noiseSuppressor = null
+        try {
+            automaticGainControl?.release()
+        } catch (_: Throwable) {
+        }
+        automaticGainControl = null
+        try {
+            acousticEchoCanceler?.release()
+        } catch (_: Throwable) {
+        }
+        acousticEchoCanceler = null
     }
 
     private fun openBestAudioRecordWithRetry(bufferSize: Int): AudioRecord? {
@@ -312,9 +425,11 @@ class OfflineSpeechRecognizer(private val context: Context) {
         val reopened = openBestAudioRecord(bufferSize) ?: return null
         return try {
             audioRecord = reopened
+            attachHardwareAudioEffects(reopened.audioSessionId)
             reopened.startRecording()
             reopened
         } catch (_: Throwable) {
+            releaseAudioEffects()
             try {
                 reopened.release()
             } catch (_: Throwable) {
@@ -340,6 +455,7 @@ class OfflineSpeechRecognizer(private val context: Context) {
         }
 
         releaseAudioResources()
+        vad.resetUtterance()
         _amplitude.value = 0f
 
         val finalText = if (emitPendingFinal && !turnEmitted.get()) {
@@ -372,8 +488,6 @@ class OfflineSpeechRecognizer(private val context: Context) {
     }
 
     private fun openBestAudioRecord(bufferSize: Int): AudioRecord? {
-        // VOICE_RECOGNITION delivers cleaner un-compressed 16kHz PCM tuned for speech recognition;
-        // MIC acts as fallback if a device lacks a dedicated recognition route.
         val sources = listOf(
             MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC
@@ -401,6 +515,7 @@ class OfflineSpeechRecognizer(private val context: Context) {
     }
 
     private fun releaseAudioResources() {
+        releaseAudioEffects()
         try {
             audioRecord?.stop()
         } catch (_: IllegalStateException) {
@@ -411,72 +526,6 @@ class OfflineSpeechRecognizer(private val context: Context) {
         } catch (_: Throwable) {
         }
         audioRecord = null
-    }
-
-    private data class PcmStats(
-        val rawRms: Float,
-        val displayAmplitude: Float,
-        val peak: Int,
-        val nextGain: Float
-    )
-
-    private fun processContinuousPcm(
-        bytes: ByteArray,
-        length: Int,
-        noiseFloorRms: Float,
-        currentGain: Float
-    ): PcmStats {
-        if (length < 2) return PcmStats(0f, 0f, 0, currentGain)
-        var sumSq = 0.0
-        var peak = 0
-        val sampleCount = length / 2
-
-        var i = 0
-        while (i + 1 < length) {
-            val low = bytes[i].toInt() and 0xFF
-            val high = bytes[i + 1].toInt()
-            val sample = (high shl 8) or low
-            val absSample = abs(sample)
-            if (absSample > peak) peak = absSample
-            val norm = sample / 32768.0
-            sumSq += norm * norm
-            i += 2
-        }
-
-        val rawRms = sqrt(sumSq / sampleCount.coerceAtLeast(1)).toFloat()
-
-        // Smooth sample-by-sample envelope slewing prevents MFCC-corrupting step discontinuities
-        val targetGain = when {
-            peak > 18000 -> 1.0f
-            rawRms > noiseFloorRms * 1.3f && peak in 300..11000 ->
-                (14000f / peak.toFloat()).coerceIn(1.0f, 2.2f)
-            else -> 1.0f
-        }
-
-        var gain = currentGain
-        val step = 0.0025f
-        if (gain > 1.02f || targetGain > 1.02f) {
-            var idx = 0
-            while (idx + 1 < length) {
-                gain += (targetGain - gain) * step
-                val low = bytes[idx].toInt() and 0xFF
-                val high = bytes[idx + 1].toInt()
-                val sample = (high shl 8) or low
-                val scaled = (sample * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                bytes[idx] = (scaled and 0xFF).toByte()
-                bytes[idx + 1] = ((scaled shr 8) and 0xFF).toByte()
-                idx += 2
-            }
-        } else {
-            gain = 1.0f
-        }
-
-        return PcmStats(
-            rawRms = rawRms,
-            displayAmplitude = (rawRms * 5.5f).coerceIn(0f, 1f),
-            peak = peak,
-            nextGain = gain
-        )
     }
 
     private fun parseJsonField(json: String?, key: String): String {
@@ -492,11 +541,9 @@ class OfflineSpeechRecognizer(private val context: Context) {
         private const val TAG = "OfflineSpeechRecognizer"
         private const val SAMPLE_RATE = 16000
         private const val BUFFER_SIZE_BYTES = 4096
-        private const val INITIAL_NOISE_FLOOR = 0.012f
-        private const val MIN_SPEECH_RMS = 0.016f
-        private const val SILENCE_ENDPOINT_MS = 1350L
+        private const val SILENCE_ENDPOINT_MS = 1300L
         private const val PARTIAL_STALL_ENDPOINT_MS = 1800L
-        private const val MIN_UTTERANCE_MS = 350L
+        private const val MIN_UTTERANCE_MS = 320L
         private const val MAX_UTTERANCE_MS = 15_000L
         private const val ZERO_FRAME_REOPEN_THRESHOLD = 28
     }

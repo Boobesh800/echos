@@ -6,6 +6,7 @@ import com.example.data.local.EchoVaultDatabase
 import com.example.data.local.SettingsDataStore
 import com.example.model.ModelDownloadManager
 import com.example.model.OfflineLlmEngine
+import com.example.voice.OfflineAudioCuePlayer
 import com.example.voice.OfflineSpeechRecognizer
 import com.example.voice.OfflineTtsManager
 import com.example.voice.VoiceAssistantOrchestrator
@@ -40,6 +41,10 @@ class EchoVaultApp : Application() {
         OfflineTtsManager(this)
     }
 
+    val audioCuePlayer: OfflineAudioCuePlayer by lazy {
+        OfflineAudioCuePlayer()
+    }
+
     val orchestrator: VoiceAssistantOrchestrator by lazy {
         VoiceAssistantOrchestrator(
             context = this,
@@ -47,7 +52,8 @@ class EchoVaultApp : Application() {
             settingsStore = settingsStore,
             llmEngine = llmEngine,
             speechRecognizer = speechRecognizer,
-            ttsManager = ttsManager
+            ttsManager = ttsManager,
+            audioCuePlayer = audioCuePlayer
         )
     }
 }

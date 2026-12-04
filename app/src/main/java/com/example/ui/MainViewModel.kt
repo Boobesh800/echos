@@ -1,7 +1,10 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
 import android.os.StatFs
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -50,6 +53,7 @@ data class EchoVaultUiState(
     val pipelineState: AssistantPipelineState = AssistantPipelineState.Idle,
     val micAmplitude: Float = 0f,
     val isBackgroundServiceActive: Boolean = false,
+    val isBatteryUnrestricted: Boolean = true,
     val storageFootprint: StorageFootprint = StorageFootprint()
 )
 
@@ -63,6 +67,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
+
+    private val _isBatteryUnrestricted = MutableStateFlow(checkBatteryUnrestricted())
 
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val events: SharedFlow<String> = _events.asSharedFlow()
@@ -99,11 +105,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val metaFlow = combine(
         orchestrator.isBackgroundServiceActive,
+        _isBatteryUnrestricted,
         _searchQuery,
         searchResultsFlow,
         repository.totalMessageCount
-    ) { bgActive, query, results, msgCount ->
-        MetaBundle(bgActive, query, results, msgCount)
+    ) { bgActive, batteryOk, query, results, msgCount ->
+        MetaBundle(bgActive, batteryOk, query, results, msgCount)
     }
 
     val uiState: StateFlow<EchoVaultUiState> = combine(
@@ -131,6 +138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pipelineState = runtime.pipeline,
             micAmplitude = runtime.amp,
             isBackgroundServiceActive = meta.bgActive,
+            isBatteryUnrestricted = meta.batteryUnrestricted,
             storageFootprint = StorageFootprint(
                 modelsBytesUsed = usedBytes,
                 availableBytesOnDevice = freeBytes,
@@ -143,6 +151,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         initialValue = EchoVaultUiState()
     )
 
+    fun refreshBatteryStatus() {
+        _isBatteryUnrestricted.value = checkBatteryUnrestricted()
+    }
+
+    private fun checkBatteryUnrestricted(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return runCatching {
+            val pm = app.getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(app.packageName)
+        }.getOrDefault(true)
+    }
+
     fun startVoiceTurn() = orchestrator.startVoiceTurn()
 
     fun stopVoiceTurnAndCommit() = orchestrator.stopVoiceTurnAndCommit()
@@ -152,6 +172,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun stopSpeaking() = orchestrator.stopSpeaking()
 
     fun toggleScreenOffBackgroundMode() {
+        refreshBatteryStatus()
         if (orchestrator.isBackgroundServiceActive.value) {
             orchestrator.stopScreenOffBackgroundMode()
             _events.tryEmit("Background screen-off listening stopped.")
@@ -312,6 +333,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsStore.setMaxTokens(tokens) }
     }
 
+    fun setAudioCuesEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsStore.setAudioCuesEnabled(enabled) }
+    }
+
     fun setDarkTheme(dark: Boolean) {
         viewModelScope.launch { settingsStore.setDarkTheme(dark) }
     }
@@ -334,6 +359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private data class MetaBundle(
         val bgActive: Boolean,
+        val batteryUnrestricted: Boolean,
         val searchQuery: String,
         val searchResults: List<MessageEntity>,
         val totalMessages: Int

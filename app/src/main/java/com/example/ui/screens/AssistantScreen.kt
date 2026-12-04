@@ -32,6 +32,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.BatteryAlert
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Hearing
 import androidx.compose.material.icons.rounded.Lock
@@ -89,6 +90,7 @@ fun AssistantScreen(
     onStopVoiceTurn: () -> Unit,
     onStopSpeaking: () -> Unit,
     onToggleBackgroundService: () -> Unit,
+    onOpenBatterySettings: () -> Unit,
     onSubmitText: (String, Boolean) -> Unit,
     onNewConversation: () -> Unit,
     onDownloadStarterBundle: (Boolean) -> Unit,
@@ -189,6 +191,16 @@ fun AssistantScreen(
                 onToggle = { runWithMicPermission(onToggleBackgroundService) }
             )
 
+            AnimatedVisibility(
+                visible = !uiState.isBatteryUnrestricted &&
+                    (uiState.isBackgroundServiceActive || uiState.prefs.handsFreeContinuous)
+            ) {
+                Column {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    BatteryShieldCard(onOpenBatterySettings = onOpenBatterySettings)
+                }
+            }
+
             Spacer(modifier = Modifier.height(10.dp))
 
             val isAnyDownloading = uiState.downloads.values.any {
@@ -269,16 +281,17 @@ fun AssistantScreen(
             AnimatedVisibility(visible = uiState.pipelineState is AssistantPipelineState.Error) {
                 val errMsg = (uiState.pipelineState as? AssistantPipelineState.Error)?.message.orEmpty()
                 Surface(
-                    color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                    color = MaterialTheme.colorScheme.errorContainer,
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(vertical = 6.dp)
+                        .border(1.dp, MaterialTheme.colorScheme.error, MaterialTheme.shapes.medium)
                 ) {
                     Text(
                         text = errMsg,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
                         modifier = Modifier.padding(12.dp)
                     )
                 }
@@ -449,6 +462,59 @@ private fun ScreenOffControlCard(
 }
 
 @Composable
+private fun BatteryShieldCard(
+    onOpenBatterySettings: () -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.secondary.copy(alpha = 0.65f),
+                shape = MaterialTheme.shapes.medium
+            )
+            .testTag("battery_shield_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.BatteryAlert,
+                contentDescription = "Battery optimization warning for long screen-off voice",
+                tint = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.size(22.dp)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Unrestricted Battery Recommended",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Text(
+                    text = "Allow Unrestricted battery for EchoVault so offline answers never pause after 30 minutes screen-off.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            FilledTonalButton(
+                onClick = onOpenBatterySettings,
+                modifier = Modifier
+                    .height(48.dp)
+                    .testTag("open_battery_settings_button")
+            ) {
+                Text("Unrestrict")
+            }
+        }
+    }
+}
+
+@Composable
 private fun StarterSetupCard(
     hasLlm: Boolean,
     hasStt: Boolean,
@@ -498,7 +564,7 @@ private fun StarterSetupCard(
                     Text(
                         text = "PRIVACY-FIRST OFFLINE SETUP",
                         style = MonoTelemetryStyle,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
@@ -569,6 +635,9 @@ private fun StarterSetupCard(
                     }
                     OutlinedButton(
                         onClick = onOpenModelHub,
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = MaterialTheme.colorScheme.onSurface
+                        ),
                         modifier = Modifier
                             .weight(1f)
                             .height(48.dp)
@@ -656,7 +725,7 @@ private fun MessageBubble(message: MessageEntity) {
                             "ECHOVAULT • OFFLINE"
                         },
                         style = MonoTelemetryStyle,
-                        color = if (isUser) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     if (!isUser && message.latencyMs > 0L) {
                         Spacer(modifier = Modifier.width(8.dp))
@@ -707,7 +776,7 @@ private fun LiveTranscriptCard(
                 Text(
                     text = label,
                     style = MonoTelemetryStyle,
-                    color = if (isAccent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
             Spacer(modifier = Modifier.height(6.dp))
@@ -790,10 +859,10 @@ private fun VoiceControlDock(
                     )
                     Text(
                         text = when {
-                            isListening -> "Mic level ${(micAmplitude * 100).toInt()}% • Zero cloud audio"
+                            isListening -> "Smart VAD listening • Mic ${(micAmplitude * 100).toInt()}%"
                             isThinking -> "Running quantized weights in RAM"
                             isSpeaking -> "Offline Text-to-Speech active"
-                            else -> "Or type a question below"
+                            else -> "Auto speech detection • Or type below"
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

@@ -50,6 +50,8 @@ class OfflineLlmEngine(private val context: Context) {
     private var loadedModelName: String? = null
     private var loadedMaxTokens: Int = 768
     private var activeBackend: LlmInference.Backend = LlmInference.Backend.CPU
+    private var turnsSinceReload: Int = 0
+    private var consecutiveEmptyTurns: Int = 0
 
     private val _status = MutableStateFlow<LlmEngineStatus>(LlmEngineStatus.Unloaded)
     val status: StateFlow<LlmEngineStatus> = _status.asStateFlow()
@@ -141,10 +143,16 @@ class OfflineLlmEngine(private val context: Context) {
 
         val runnerJob = launch(inferenceDispatcher) {
             mutex.withLock {
-                var engine = llmInference
-                if (engine == null) {
+                var engine: LlmInference = llmInference ?: run {
                     close(IllegalStateException("No offline brain model loaded. Download and activate a low-GB model first."))
                     return@withLock
+                }
+
+                if ((turnsSinceReload >= RELOAD_INTERVAL_TURNS || consecutiveEmptyTurns >= 2) &&
+                    loadedModelPath != null
+                ) {
+                    Log.i(TAG, "Preventive LlmInference recycle (turns=$turnsSinceReload, empty=$consecutiveEmptyTurns)")
+                    reloadLoadedEngine(activeBackend)?.let { engine = it }
                 }
 
                 var generated = runSingleSession(
@@ -176,20 +184,9 @@ class OfflineLlmEngine(private val context: Context) {
                         activeBackend
                     }
                     Log.w(TAG, "Inference yielded no tokens; reloading model on $targetBackend and retrying")
-                    val path = loadedModelPath!!
-                    val id = loadedModelId.orEmpty()
-                    val name = loadedModelName.orEmpty()
-                    closeInternal()
-                    val reload = createEngineWithFallback(path, loadedMaxTokens, targetBackend)
-                    reload.onSuccess { (freshEngine, usedBackend) ->
-                        llmInference = freshEngine
-                        loadedModelPath = path
-                        loadedModelId = id
-                        loadedModelName = name
-                        activeBackend = usedBackend
-                        _status.value = LlmEngineStatus.Ready(id, name)
-                        engine = freshEngine
-                        runSingleSession(
+                    val freshEngine = reloadLoadedEngine(targetBackend)
+                    if (freshEngine != null) {
+                        generated = runSingleSession(
                             engine = freshEngine,
                             question = question,
                             recentHistory = emptyList(),
@@ -198,6 +195,13 @@ class OfflineLlmEngine(private val context: Context) {
                             emitChunk = { chunk -> trySend(chunk) }
                         )
                     }
+                }
+
+                if (generated) {
+                    turnsSinceReload++
+                    consecutiveEmptyTurns = 0
+                } else {
+                    consecutiveEmptyTurns++
                 }
 
                 close()
@@ -302,6 +306,26 @@ class OfflineLlmEngine(private val context: Context) {
         }
     }
 
+    private fun reloadLoadedEngine(targetBackend: LlmInference.Backend): LlmInference? {
+        val path = loadedModelPath ?: return null
+        val id = loadedModelId.orEmpty()
+        val name = loadedModelName.orEmpty()
+        val budget = loadedMaxTokens
+        closeInternal()
+        val reload = createEngineWithFallback(path, budget, targetBackend)
+        return reload.getOrNull()?.let { (freshEngine, usedBackend) ->
+            llmInference = freshEngine
+            loadedModelPath = path
+            loadedModelId = id
+            loadedModelName = name
+            loadedMaxTokens = budget
+            activeBackend = usedBackend
+            turnsSinceReload = 0
+            _status.value = LlmEngineStatus.Ready(id, name)
+            freshEngine
+        }
+    }
+
     private fun closeInternal() {
         try {
             llmInference?.close()
@@ -311,6 +335,8 @@ class OfflineLlmEngine(private val context: Context) {
         loadedModelPath = null
         loadedModelId = null
         loadedModelName = null
+        turnsSinceReload = 0
+        consecutiveEmptyTurns = 0
     }
 
     private fun stripTemplateArtifacts(raw: String): String {
@@ -386,5 +412,6 @@ class OfflineLlmEngine(private val context: Context) {
     companion object {
         private const val TAG = "OfflineLlmEngine"
         private const val INFERENCE_TIMEOUT_MS = 35_000L
+        private const val RELOAD_INTERVAL_TURNS = 35
     }
 }
